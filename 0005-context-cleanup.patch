@@ -1,0 +1,33 @@
+From c14d4196330d52e33940e1210cc7d457484546c8 Mon Sep 17 00:00:00 2001
+From: Xavier audit proposal <review@xavier.invalid>
+Date: Tue, 15 Dec 2026 13:23:20 -0500
+Subject: [PATCH] Do not mask interrupts in context manager cleanup
+
+A return in finally discards an interrupt raised while joining
+the worker, even after a successful with block. Keep best-effort
+cleanup for ordinary exceptions without suppressing the body error.
+This also clears the Python 3.15 SyntaxWarning.
+
+diff --git a/jtop/jtop.py b/jtop/jtop.py
+index b93ce86afa2ea287654daf20a1d45e3ac2812577..8120d0957cd61ea2991dbe253d6f5311c38f2cc1 100644
+--- a/jtop/jtop.py
++++ b/jtop/jtop.py
+@@ -1298,13 +1298,9 @@ sudo jtop --install-service""".format(
+     def __exit__(self, exc_type, exc_val, exc_tb):
+         """ Exit function for 'with' statement """
+         try:
+-            try:
+-                self.close()
+-            except Exception:
+-                pass
+-
+-        finally:
+-            if exc_tb is not None:
+-                return False
+-            return True
++            self.close()
++        except Exception:
++            # Preserve best-effort cleanup, including an active body error.
++            pass
++        return False
+ # EOF

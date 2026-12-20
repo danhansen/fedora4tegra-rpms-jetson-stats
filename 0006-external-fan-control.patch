@@ -1,0 +1,134 @@
+From 640ca78b9b88ffbd8329b1fc551e99aa3357ec74 Mon Sep 17 00:00:00 2001
+From: Xavier audit proposal <review@xavier.invalid>
+Date: Tue, 15 Dec 2026 13:21:27 -0500
+Subject: [PATCH] Keep fan telemetry and defer ownership to Fedora platform
+ services
+
+Xavier has a fan supervisor with an exclusive lock and a journal.
+Stock jtop can mistakenly reapply the prior PWM and change the kernel
+governor just by restoring a clock snapshot. Keep the upstream sensor
+path but give the daemon an external profile, skip saved manual
+settings and reject direct requests from both old and new clients.
+This is downstream policy for the optional Xavier RPM. It does not
+make jtop read-only for other hardware.
+
+diff --git a/jtop/core/fan.py b/jtop/core/fan.py
+index 7279b997fbe3bdfaa5d94c892d6c240c70813554..9c4f1d8dd249dcf7838ddcea7798442190df1d04 100644
+--- a/jtop/core/fan.py
++++ b/jtop/core/fan.py
+@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
+ 
+ COMMAND_TIMEOUT = 4.0
+ FAN_MANUAL_NAME = 'manual'
++FAN_EXTERNAL_NAME = 'external'
+ FAN_TEMP_CONTROL_NAME = 'temp_control'
+ FAN_PWM_RE = re.compile(r'^pwm\d+$')
+ FAN_PWM_ENABLE_RE = re.compile(r'^pwm\d+_enable$')
+@@ -505,6 +506,8 @@ class Fan(GenericInterface):
+             raise JtopException("Fan \"{name}\" does not exist".format(name=name))
+         if idx >= len(self._data[name]['speed']) or idx < 0:
+             raise JtopException("Fan \"{name}\" have only {len} fans".format(name=name, len=len(self._data[name]['speed'])))
++        if self.get_profile(name) == FAN_EXTERNAL_NAME:
++            raise JtopException('Fan is managed externally')
+         if speed == self._data[name]['speed'][idx]:
+             return
+         self._controller.put({'fan': {'command': 'speed', 'name': name, 'speed': speed, 'idx': idx}})
+@@ -815,3 +818,31 @@ class FanService(object):
+                 else:
+                     fan_status[name]['profile'] = FAN_MANUAL_NAME
+         return fan_status
++
++
++class MonitorFanService(FanService):
++    """Read hwmon through upstream, leave PWM and cooling policy to the platform."""
++
++    def initialization(self):
++        # A saved manual profile can predate the external supervisor.
++        pass
++
++    def get_configs(self):
++        return {name: [FAN_EXTERNAL_NAME] for name in self._fan_list}
++
++    def get_status(self):
++        status = super().get_status()
++        for fan in status.values():
++            fan['profile'] = FAN_EXTERNAL_NAME
++        return status
++
++    def set_profile(self, name, profile):
++        if profile == FAN_EXTERNAL_NAME:
++            return True
++        logger.warning("Fan %s is managed externally", name)
++        return False
++
++    def set_speed(self, name, speed, index):
++        # Old clients may still send requests after a daemon upgrade.
++        logger.warning("Fan %s is managed externally", name)
++        return False
+diff --git a/jtop/gui/pcontrol.py b/jtop/gui/pcontrol.py
+index 2435c415955cdb280faa6851518e7b6ae1e5a17f..94f8c913725c2515f510823aa5730e8d67bf72a9 100644
+--- a/jtop/gui/pcontrol.py
++++ b/jtop/gui/pcontrol.py
+@@ -20,6 +20,7 @@ from .jtopgui import Page
+ # Graphics elements
+ from .lib.common import unit_to_string
+ # Graphic library
++from ..core.fan import FAN_EXTERNAL_NAME
+ from .lib.colors import NColors
+ from .lib.chart import Chart
+ from .lib.smallbutton import SmallButton, ButtonList
+@@ -535,6 +536,8 @@ class CTRL(Page):
+                     label_fan += " - {rpm}RPM".format(rpm=fan['rpm'][idx])
+                 # Draw GPU chart
+                 gui_chart['fan'][idx]['chart'].draw(self.stdscr, size_x, size_y, label=label_fan, y_label=False)
++                if fan.get('profile') == FAN_EXTERNAL_NAME:
++                    continue
+                 # Draw speed buttons
+                 pos_x_control_fan = (fan_speed_width - 6) // 2
+                 if fan_speed_width > 40:
+diff --git a/jtop/jtop.py b/jtop/jtop.py
+index 66e28eafca67bdfa63e731b3aa290d3ec317a408..b93ce86afa2ea287654daf20a1d45e3ac2812577 100644
+--- a/jtop/jtop.py
++++ b/jtop/jtop.py
+@@ -27,7 +27,7 @@ from threading import Thread
+ from .service import JtopManager
+ from .core.hardware import get_platform_variables
+ from .core.memory import Memory
+-from .core.fan import Fan
++from .core.fan import FAN_EXTERNAL_NAME, Fan
+ from .core.gpu import GPU
+ from .core.jetson_clocks import JetsonClocks
+ from .core.nvpmodel import NVPModel
+@@ -222,8 +222,8 @@ class jtop(Thread):
+                     break
+                 counter += 1
+             yield counter != max_counter, "clear jetson_clocks configuration file"
+-        # Reset fan control
+-        if self.fan is not None:
++        # The daemon reports the same ownership model for all fans.
++        if self.fan and self.fan.profile != FAN_EXTERNAL_NAME:
+             # Reset mode fan
+             for name in self.fan:
+                 profile_default = self.fan.get_profile_default(name)
+diff --git a/jtop/service.py b/jtop/service.py
+index c5a70c96d98ccec6d330d59589564e95c1571d20..c6fe41d6ff10f4994baa384c7d1d9f50e9e5174c 100644
+--- a/jtop/service.py
++++ b/jtop/service.py
+@@ -48,7 +48,7 @@ from .core.gpu import GPUService
+ from .core.engine import EngineService
+ from .core.temperature import TemperatureService
+ from .core.power import PowerService
+-from .core.fan import FanService
++from .core.fan import MonitorFanService
+ from .core.jetson_clocks import JetsonClocksService
+ from .core.nvpmodel import NVPModelService
+ from .core.hw_detect import is_thor
+@@ -427,7 +427,7 @@ class JtopServer(Process):
+         # Setup Power meter service
+         self.power = PowerService()
+         # Initialize Fan
+-        self.fan = FanService(self.config)
++        self.fan = MonitorFanService(self.config)
+         # Initialize jetson_clocks controller
+         self.jetson_clocks = JetsonClocksService(self.config, self.fan)
+         # Initialize nvpmodel controller

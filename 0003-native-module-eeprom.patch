@@ -1,0 +1,69 @@
+From 5e5f7f537bdadf354e7c5d3473c353bb1dd4940e Mon Sep 17 00:00:00 2001
+From: Xavier audit proposal <review@xavier.invalid>
+Date: Tue, 15 Dec 2026 13:22:44 -0500
+Subject: [PATCH] Identify a unique named module EEPROM before falling back to
+ raw buses
+
+Adapt the Fedora 7.2.2 named-NVMEM change (packaging 2e8e957)
+to 7.3.0. The dynamic numeric suffix is not the module identity.
+Avoid forced SMBus in the part probe and issue-report path if a
+provider is bound or enumeration fails. Preserve upstream discovery
+when no provider exists.
+
+diff --git a/jtop/core/jetson_variables.py b/jtop/core/jetson_variables.py
+index a409030e6acbe18f191152f60fd0f51f388e6627..ed80f840adf2502c4e675a8864fe59497e57f2ad 100644
+--- a/jtop/core/jetson_variables.py
++++ b/jtop/core/jetson_variables.py
+@@ -212,11 +212,27 @@ def read_i2c_raw_data(bus, registry, size_block):
+     return string_data
+ 
+ 
++def _module_eeproms():
++    # A provider can exist even if its nvmem file is unreadable or absent.
++    # Avoid globbing that file and treating a scan error as no provider.
++    try:
++        return [p / 'nvmem' for p in Path('/sys/bus/nvmem/devices').iterdir()
++                if re.fullmatch(r'module[0-9]*', p.name)]
++    except FileNotFoundError:
++        return []
++
++
+ def get_jetson_raw_output():
+     raw_output = {}
+     # Catch all output from all files
+     for file in RAW_FILES:
+         raw_output[file] = cat(file).strip('\n') if os.path.isfile(file) else "No such file or directory"
++    # Diagnostics must respect the same driver ownership as part detection.
++    try:
++        if _module_eeproms():
++            return raw_output
++    except OSError:
++        return raw_output
+     # Read all output from all I2C ports
+     for bus_number in I2C_EEPROM_BUS:
+         try:
+@@ -307,6 +323,24 @@ def get_variables_from_dtsfilename():
+ 
+ 
+ def get_part_number():
++    try:
++        paths = _module_eeproms()
++        if len(paths) > 1:
++            return '', ''
++        if paths:
++            # Jetson module EEPROM bytes 20 through 48 hold the 699 part number.
++            with paths[0].open('rb', buffering=0) as eeprom:
++                eeprom.seek(20)
++                field = eeprom.read(29)
++            if len(field) != 29:
++                return '', ''
++            part = field.rstrip(b'\0').decode('ascii')
++            if not re.match(r'^699-\d{5}-\d{4}-', part):
++                return '', ''
++            return part, 'p' + part[5:9] + '-' + part[10:14]
++    except (OSError, UnicodeError):
++        return '', ''
++
+     part_number = ''
+     jetson_part_number = ''
+     # Find 699-level part number from EEPROM and extract P-number

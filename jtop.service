@@ -1,0 +1,18 @@
+[Unit]
+Description=Jetson statistics and privileged control service
+# Let the optional Xavier service apply the GPU mask before probing it.
+After=systemd-modules-load.service xavier-power.service
+
+[Service]
+Environment=JTOP_SERVICE=True
+ExecStart=/usr/bin/jtop --force
+StateDirectory=jtop
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=10s
+TimeoutStartSec=30s
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=multi-user.target

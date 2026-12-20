@@ -1,0 +1,30 @@
+From 2bebbfe20a0c7b38fef12c6408037783df078429 Mon Sep 17 00:00:00 2001
+From: Xavier audit proposal <review@xavier.invalid>
+Date: Tue, 15 Dec 2026 13:22:44 -0500
+Subject: [PATCH] Allow a longer timeout for clock inventory only
+
+Keep the Fedora Xavier 7.2.2 cold-start allowance from 2e8e957.
+Do not extend the timeouts for clock changes or state persistence.
+
+diff --git a/jtop/core/jetson_clocks.py b/jtop/core/jetson_clocks.py
+index 34523c06e901bcd38128a173877bf1266abe442b..8316e3d28427182d9648be326f37e990236fad12 100644
+--- a/jtop/core/jetson_clocks.py
++++ b/jtop/core/jetson_clocks.py
+@@ -31,6 +31,8 @@ logger = logging.getLogger(__name__)
+ 
+ PATH_JETSON_CLOCKS = ['/usr/bin/jetson_clocks', '/home/nvidia/jetson_clocks.sh']
+ COMMAND_TIMEOUT = 3.0
++# A cold inventory can take longer than a clock change on Xavier.
++SHOW_TIMEOUT = 10.0
+ CONFIG_DEFAULT_BOOT = False
+ CONFIG_DEFAULT_DELAY = 60  # In seconds
+ CONFIG_DEFAULT_L4T_FILE = "l4t_dfs.conf"
+@@ -519,7 +521,7 @@ class JetsonClocksService(object):
+         cmd = Command([self._jetson_clocks_bin, '--show'])
+         list_engines = {}
+         try:
+-            lines = cmd(timeout=COMMAND_TIMEOUT)
++            lines = cmd(timeout=SHOW_TIMEOUT)
+             list_engines = decode_show_message(lines)
+         except Command.TimeoutException as e:
+             logger.warning("Timeout {}".format(e))
